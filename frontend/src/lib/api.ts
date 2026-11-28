@@ -358,3 +358,85 @@ export function getCurrentUser(): Promise<UserProfile> {
 export function getUserActivity(): Promise<UserActivitySummary> {
   return request<UserActivitySummary>("/api/v1/auth/activity");
 }
+
+export interface AgentPreflightResponse {
+  domain: string;
+  agent_installed: boolean;
+  agent_version?: string | null;
+  current_state: Record<string, boolean>;
+  message: string;
+  suggested_agent_key?: string | null;
+}
+
+export interface ShieldDeployRequest {
+  url: string;
+  authorized: boolean;
+  approved_by?: string;
+  controls: Record<string, boolean>;
+}
+
+export interface ShieldDeployResponse {
+  shield_id: string;
+  domain: string;
+  origin_url: string;
+  fixed_website_url: string;
+  mode: string;
+  applied_controls: string[];
+  before_score: number;
+  before_grade: string;
+  after_score: number;
+  after_grade: string;
+  score_delta: number;
+  fixed_codes: string[];
+  remaining_findings: ScanResponse["findings"];
+  injected_headers: Record<string, string>;
+  legal_notice: string;
+}
+
+export function checkAgentPreflight(url: string): Promise<AgentPreflightResponse> {
+  return request<AgentPreflightResponse>("/api/v1/agent/preflight", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ url }),
+  });
+}
+
+export function deployHardenedShield(
+  payload: ShieldDeployRequest
+): Promise<ShieldDeployResponse> {
+  return request<ShieldDeployResponse>("/api/v1/shield/deploy", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+}
+
+export function revokeHardenedShield(
+  shieldId: string
+): Promise<{ status: string; shield_id: string }> {
+  return request<{ status: string; shield_id: string }>(
+    `/api/v1/shield/${encodeURIComponent(shieldId)}`,
+    { method: "DELETE" }
+  );
+}
+
+
+export interface ShieldLiveVerifyResponse {
+  shield_id: string;
+  domain: string;
+  live_http_status: number;
+  dotenv_http_status: number;
+  latency_ms: number;
+  all_checks_passed: boolean;
+  checks: Record<string, boolean>;
+  observed_security_headers: Record<string, string>;
+}
+
+export function verifyHardenedShieldLive(
+  shieldId: string
+): Promise<ShieldLiveVerifyResponse> {
+  return request<ShieldLiveVerifyResponse>(
+    `/api/v1/shield/${encodeURIComponent(shieldId)}/verify`,
+    { method: "POST" }
+  );
+}

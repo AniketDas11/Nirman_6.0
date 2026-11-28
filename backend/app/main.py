@@ -361,7 +361,7 @@ async def remediate_target(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid Agent Key — target server denied remote modification.",
         )
-    if agent_resp.status_code == 404:
+    if agent_resp.status_code in (404, 405):
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=(
@@ -591,3 +591,393 @@ async def get_my_activity(current_user: UserRecord = Depends(get_current_user)):
         remote_patches_count=sum(1 for i in items if i.action_type == "REMOTE_PATCH"),
        recent_activities=items,
     )
+
+# ---------------------------------------------------------------------------
+# Enterprise Pre-Flight Handshake & Lawful Edge Hardening Shield (IT Act s.43)
+# ---------------------------------------------------------------------------
+import secrets as _secrets
+from urllib.parse import urljoin as _urljoin
+from fastapi import Request as _Request, Response as _Response
+from app.database import SessionLocal as _ShieldSessionLocal
+from app.models import HardenedShieldRecord
+from app.schemas import (
+    AgentPreflightRequest,
+    AgentPreflightResponse,
+    ShieldDeployRequest,
+    ShieldDeployResponse,
+)
+from app.engine.shield_proxy import (
+    DEFAULT_SHIELD_CONTROLS,
+    HOP_BY_HOP_HEADERS,
+    build_hardened_headers,
+    evaluate_shield_impact,
+    harden_html_body,
+    harden_set_cookie,
+    is_blocked_sensitive_path,
+)
+
+
+def _save_shield_record(
+    shield_id: str,
+    user_id: int | None,
+    origin_url: str,
+    domain: str,
+    approved_by: str,
+    controls: dict[str, bool],
+) -> None:
+    with _ShieldSessionLocal() as db:
+        db.add(
+            HardenedShieldRecord(
+                id=shield_id,
+                user_id=user_id,
+                origin_url=origin_url,
+                domain=domain,
+                approved_by=approved_by,
+                controls=controls,
+                active=True,
+            )
+        )
+        db.commit()
+
+
+def _get_active_shield(shield_id: str) -> HardenedShieldRecord | None:
+    with _ShieldSessionLocal() as db:
+        return (
+            db.query(HardenedShieldRecord)
+            .filter(HardenedShieldRecord.id == shield_id, HardenedShieldRecord.active.is_(True))
+            .first()
+        )
+
+
+def _revoke_shield_record(shield_id: str, user_id: int | None) -> bool:
+    with _ShieldSessionLocal() as db:
+        query = db.query(HardenedShieldRecord).filter(HardenedShieldRecord.id == shield_id)
+        if user_id is not None:
+            query = query.filter(HardenedShieldRecord.user_id == user_id)
+        record = query.first()
+        if not record:
+            return False
+        record.active = False
+        db.commit()
+        return True
+
+
+@app.post("/api/v1/agent/preflight", response_model=AgentPreflightResponse, tags=["Enterprise Auto-Fix"])
+async def check_agent_preflight(
+    payload: AgentPreflightRequest,
+    current_user: UserRecord | None = Depends(get_optional_current_user),
+):
+    """Detect whether the target has the CyberGuard Origin Agent or needs Edge Shield mode."""
+    if current_user and current_user.role != "enterprise":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Role-based access denied: Remote remediation requires an Enterprise account.",
+        )
+
+    try:
+        target = await asyncio.to_thread(validate_target_url, payload.url)
+    except SSRFError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+    parsed = urlparse(target.normalized_url)
+    status_endpoint = f"{parsed.scheme}://{parsed.netloc}/_cyberguard/status"
+
+    try:
+        async with httpx.AsyncClient(timeout=5.0, follow_redirects=False) as client:
+            resp = await client.get(status_endpoint)
+        if resp.status_code == 200:
+            data = resp.json()
+            if isinstance(data, dict) and data.get("agent") == "cyberguard-msme-agent":
+                return AgentPreflightResponse(
+                    domain=target.hostname,
+                    agent_installed=True,
+                    agent_version=str(data.get("version", "1.0.0")),
+                    current_state=data.get("patches", {}),
+                    message="Authorized CyberGuard Origin Agent verified online. Direct server patching unlocked.",
+                )
+    except Exception:
+        pass
+
+    return AgentPreflightResponse(
+        domain=target.hostname,
+        agent_installed=False,
+        message=(
+            f"No origin agent detected on {target.hostname}. "
+            "Grant permission below to deploy a lawful CyberGuard Hardened Edge Shield "
+            "and receive a live fixed website URL immediately."
+        ),
+        suggested_agent_key=f"cg_live_{_secrets.token_urlsafe(16)}",
+    )
+
+
+@app.post("/api/v1/shield/deploy", response_model=ShieldDeployResponse, tags=["Enterprise Auto-Fix"])
+async def deploy_hardened_shield(
+    payload: ShieldDeployRequest,
+    request: _Request,
+    current_user: UserRecord | None = Depends(get_optional_current_user),
+):
+    """Deploy a permissioned, lawful Edge Hardening Shield and return a live fixed website URL."""
+    if current_user and current_user.role != "enterprise":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Role-based access denied: Edge Shield deployment requires an Enterprise account.",
+        )
+    if not payload.authorized:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Explicit owner permission and IT Act Sec. 43 authorization are required.",
+        )
+
+    try:
+        target = await asyncio.to_thread(validate_target_url, payload.url)
+    except SSRFError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+    _, raw_findings, _ = await run_all_scanners(target)
+    ordered_findings = sort_findings(raw_findings)
+    before_score, before_grade = calculate_score(ordered_findings)
+    enriched_findings, _ = enrich_and_generate_patches(target.hostname, ordered_findings)
+
+    merged_controls = {
+        k: bool(payload.controls.get(k, default_val))
+        for k, default_val in DEFAULT_SHIELD_CONTROLS.items()
+    }
+    applied_controls = [k for k, v in merged_controls.items() if v]
+    if not applied_controls:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Select at least one security control permission to apply.",
+        )
+
+    shield_id = _secrets.token_urlsafe(8)
+    actor = (
+        f"{current_user.full_name} ({current_user.email})"
+        if current_user
+        else payload.approved_by
+    )
+
+    await asyncio.to_thread(
+        _save_shield_record,
+        shield_id,
+        current_user.id if current_user else None,
+        target.normalized_url,
+        target.hostname,
+        actor,
+        merged_controls,
+    )
+
+    fixed_codes, remaining_findings = evaluate_shield_impact(enriched_findings, merged_controls)
+    after_score, after_grade = calculate_score(remaining_findings)
+    injected_headers = build_hardened_headers(merged_controls)
+
+    import os as _os
+    public_base = _os.getenv("PUBLIC_BASE_URL", "").strip().rstrip("/")
+    if public_base:
+        fixed_website_url = f"{public_base}/shield/{shield_id}/"
+    else:
+        proto = request.headers.get("x-forwarded-proto", request.url.scheme)
+        host = request.headers.get("x-forwarded-host", request.url.netloc)
+        fixed_website_url = f"{proto}://{host}/shield/{shield_id}/"
+
+    await asyncio.to_thread(
+        log_user_activity,
+        current_user.id if current_user else None,
+        "EDGE_SHIELD_DEPLOY",
+        target.hostname,
+        f"Grade {after_grade}",
+        after_score,
+        f"Deployed Edge Shield ({before_score} -> {after_score}, {len(fixed_codes)} findings fixed)",
+    )
+
+    return ShieldDeployResponse(
+        shield_id=shield_id,
+        domain=target.hostname,
+        origin_url=target.normalized_url,
+        fixed_website_url=fixed_website_url,
+        applied_controls=applied_controls,
+        before_score=before_score,
+        before_grade=before_grade,
+        after_score=after_score,
+        after_grade=after_grade,
+        score_delta=after_score - before_score,
+        fixed_codes=fixed_codes,
+        remaining_findings=remaining_findings,
+        injected_headers=injected_headers,
+        legal_notice=(
+            "Compliant with IT Act Sec. 43: Origin server was not altered without an agent. "
+            "Traffic served through this authorized Edge Shield enforces all selected web-layer fixes; "
+            "DNS registrar records (SPF/DMARC/CAA) remain at your domain registrar."
+        ),
+    )
+
+
+@app.delete("/api/v1/shield/{shield_id}", tags=["Enterprise Auto-Fix"])
+async def revoke_hardened_shield(
+    shield_id: str,
+    current_user: UserRecord | None = Depends(get_optional_current_user),
+):
+    """Instantly revoke an active Edge Hardening Shield."""
+    if current_user and current_user.role != "enterprise":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Enterprise account required.",
+        )
+    revoked = await asyncio.to_thread(
+        _revoke_shield_record, shield_id, current_user.id if current_user else None
+    )
+    if not revoked:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Shield not found.")
+    return {"status": "revoked", "shield_id": shield_id}
+
+
+@app.get("/shield/{shield_id}", tags=["Live Hardened Shield"])
+@app.get("/shield/{shield_id}/{subpath:path}", tags=["Live Hardened Shield"])
+async def serve_hardened_website(shield_id: str, request: _Request, subpath: str = ""):
+    """Serve the live target website wrapped in CyberGuard's permitted HTTP/HTML hardening layer."""
+    record = await asyncio.to_thread(_get_active_shield, shield_id)
+    if not record:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="CyberGuard Hardened Shield not found or has been revoked.",
+        )
+
+    controls = record.controls or {}
+    if controls.get("block_dotenv") and is_blocked_sensitive_path(subpath):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Blocked by CyberGuard Edge Shield (CWE-538 sensitive file protection).",
+        )
+
+    origin_base = record.origin_url.rstrip("/") + "/"
+    current_url = _urljoin(origin_base, subpath) if subpath else record.origin_url
+    if request.url.query:
+        current_url = f"{current_url}?{request.url.query}"
+
+    upstream_resp = None
+    try:
+        async with httpx.AsyncClient(timeout=8.0, follow_redirects=False, verify=False) as client:
+            for _ in range(4):
+                validated = await asyncio.to_thread(validate_target_url, current_url)
+                if validated.hostname != record.domain:
+                    raise HTTPException(
+                        status_code=status.HTTP_403_FORBIDDEN,
+                        detail="Cross-domain navigation blocked by CyberGuard Edge Shield scope.",
+                    )
+                upstream_resp = await client.get(
+                    validated.normalized_url,
+                    headers={"User-Agent": "CyberGuard-EdgeShield/1.0"},
+                )
+                if upstream_resp.status_code in (301, 302, 303, 307, 308) and upstream_resp.headers.get("location"):
+                    current_url = _urljoin(validated.normalized_url, upstream_resp.headers["location"])
+                    continue
+                break
+    except HTTPException:
+        raise
+    except SSRFError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"Could not reach origin website {record.domain}: {exc}",
+        ) from exc
+
+    assert upstream_resp is not None
+    content_type = upstream_resp.headers.get("content-type", "application/octet-stream")
+    raw_body = upstream_resp.content[:2 * 1024 * 1024]
+
+    if "text/html" in content_type.lower():
+        text_body = raw_body.decode(upstream_resp.encoding or "utf-8", errors="replace")
+        hardened_html = harden_html_body(
+            text_body,
+            record.origin_url,
+            bool(controls.get("fix_html")),
+            shield_prefix=f"/shield/{shield_id}",
+        )
+        out_body: bytes = hardened_html.encode("utf-8")
+        out_media_type = "text/html; charset=utf-8"
+    else:
+        out_body = raw_body
+        out_media_type = content_type
+
+    out_headers: dict[str, str] = {}
+    for k, v in upstream_resp.headers.items():
+        lk = k.lower()
+        if lk in HOP_BY_HOP_HEADERS or lk == "set-cookie":
+            continue
+        if controls.get("hide_banner") and lk in ("server", "x-powered-by"):
+            continue
+        out_headers[k] = v
+
+    out_headers.update(build_hardened_headers(controls))
+
+    resp = _Response(
+        content=out_body,
+        status_code=upstream_resp.status_code,
+        media_type=out_media_type,
+        headers=out_headers,
+    )
+
+    for raw_cookie in upstream_resp.headers.get_list("set-cookie"):
+        cookie_val = harden_set_cookie(raw_cookie) if controls.get("secure_cookies") else raw_cookie
+        resp.headers.append("set-cookie", cookie_val)
+
+    return resp
+
+
+@app.post("/api/v1/shield/{shield_id}/verify", tags=["Live Hardened Shield"])
+async def verify_hardened_shield_live(
+    shield_id: str,
+    current_user: UserRecord | None = Depends(get_optional_current_user),
+):
+    """Execute a live HTTP probe through the active Edge Shield against the real origin
+    and return actual observed headers, latency, and /.env blocking proof."""
+    import time as _time
+
+    record = await asyncio.to_thread(_get_active_shield, shield_id)
+    if not record:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Shield not found or has been revoked.",
+        )
+
+    started = _time.perf_counter()
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://cyberguard.local", timeout=10.0) as client:
+        live_resp = await client.get(f"/shield/{shield_id}/")
+        dotenv_resp = await client.get(f"/shield/{shield_id}/.env")
+    latency_ms = int((_time.perf_counter() - started) * 1000)
+
+    observed_headers = {k.lower(): v for k, v in live_resp.headers.items()}
+    checks = {
+        "shield_active": observed_headers.get("x-cyberguard-shield") == "active",
+        "hsts_present": "strict-transport-security" in observed_headers,
+        "csp_present": "content-security-policy" in observed_headers,
+        "x_frame_options_present": "x-frame-options" in observed_headers,
+        "nosniff_present": observed_headers.get("x-content-type-options", "").lower() == "nosniff",
+        "referrer_policy_present": "referrer-policy" in observed_headers,
+        "server_banner_stripped": "server" not in observed_headers and "x-powered-by" not in observed_headers,
+        "dotenv_blocked_404": dotenv_resp.status_code == 404,
+    }
+
+    return {
+        "shield_id": shield_id,
+        "domain": record.domain,
+        "live_http_status": live_resp.status_code,
+        "dotenv_http_status": dotenv_resp.status_code,
+        "latency_ms": latency_ms,
+        "all_checks_passed": all(checks.values()),
+        "checks": checks,
+        "observed_security_headers": {
+            k: v
+            for k, v in live_resp.headers.items()
+            if k.lower()
+            in {
+                "x-cyberguard-shield",
+                "strict-transport-security",
+                "content-security-policy",
+                "x-frame-options",
+                "x-content-type-options",
+                "referrer-policy",
+            }
+        },
+    }
