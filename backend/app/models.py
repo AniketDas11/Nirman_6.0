@@ -74,3 +74,19 @@ class UserActivityRecord(Base):
     score = Column(Integer, nullable=True)
     detail = Column(Text, nullable=False, default="")
     created_at = Column(DateTime(timezone=True), nullable=False)
+
+from datetime import datetime as _dt, timezone as _tz
+from sqlalchemy import Boolean as _Boolean, Column as _Column, DateTime as _DateTime, ForeignKey as _ForeignKey, Integer as _Integer, JSON as _JSON, String as _String
+
+
+class HardenedShieldRecord(Base):
+    __tablename__ = "hardened_shields"
+
+    id = _Column(_String(32), primary_key=True, index=True)
+    user_id = _Column(_Integer, _ForeignKey("users.id", ondelete="SET NULL"), index=True, nullable=True)
+    origin_url = _Column(_String(512), nullable=False)
+    domain = _Column(_String(255), nullable=False, index=True)
+    approved_by = _Column(_String(120), nullable=False)
+    controls = _Column(_JSON, nullable=False)
+    active = _Column(_Boolean, default=True, nullable=False)
+    created_at = _Column(_DateTime(timezone=True), default=lambda: _dt.now(_tz.utc), nullable=False)

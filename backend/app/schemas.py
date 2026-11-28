@@ -182,3 +182,44 @@ class UserActivitySummary(BaseModel):
     enterprise_scans_count: int
     remote_patches_count: int
     recent_activities: List[UserActivityItem]
+
+from typing import Dict as _Dict, List as _List, Optional as _Optional
+from pydantic import BaseModel as _BaseModel, Field as _Field
+
+
+class AgentPreflightRequest(_BaseModel):
+    url: str = _Field(..., min_length=3, max_length=512)
+
+
+class AgentPreflightResponse(_BaseModel):
+    domain: str
+    agent_installed: bool
+    agent_version: _Optional[str] = None
+    current_state: _Dict[str, bool] = _Field(default_factory=dict)
+    message: str
+    suggested_agent_key: _Optional[str] = None
+
+
+class ShieldDeployRequest(_BaseModel):
+    url: str = _Field(..., min_length=3, max_length=512)
+    authorized: bool
+    approved_by: str = _Field(default="Enterprise Owner", min_length=2, max_length=120)
+    controls: _Dict[str, bool] = _Field(default_factory=dict)
+
+
+class ShieldDeployResponse(_BaseModel):
+    shield_id: str
+    domain: str
+    origin_url: str
+    fixed_website_url: str
+    mode: str = "edge_shield"
+    applied_controls: _List[str]
+    before_score: int
+    before_grade: str
+    after_score: int
+    after_grade: str
+    score_delta: int
+    fixed_codes: _List[str]
+    remaining_findings: _List[FindingSchema]
+    injected_headers: _Dict[str, str]
+    legal_notice: str
