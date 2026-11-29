@@ -598,6 +598,7 @@ async def get_my_activity(current_user: UserRecord = Depends(get_current_user)):
 import secrets as _secrets
 from urllib.parse import urljoin as _urljoin
 from fastapi import Request as _Request, Response as _Response
+from fastapi.responses import JSONResponse as _JSONResponse
 from app.database import SessionLocal as _ShieldSessionLocal
 from app.models import HardenedShieldRecord
 from app.schemas import (
@@ -614,6 +615,7 @@ from app.engine.shield_proxy import (
     harden_html_body,
     harden_set_cookie,
     is_blocked_sensitive_path,
+    serve_shielded_upstream,
 )
 
 
@@ -647,6 +649,40 @@ def _get_active_shield(shield_id: str) -> HardenedShieldRecord | None:
             .filter(HardenedShieldRecord.id == shield_id, HardenedShieldRecord.active.is_(True))
             .first()
         )
+
+
+async def _serve_recorded_shield(
+    record: HardenedShieldRecord,
+    request: _Request,
+    subpath_override: str | None = None,
+) -> _Response:
+    controls = record.controls or {}
+    subpath = (
+        subpath_override
+        if subpath_override is not None
+        else request.path_params.get("subpath", "")
+    )
+    if controls.get("block_dotenv") and is_blocked_sensitive_path(subpath):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Blocked by CyberGuard Edge Shield (CWE-538 sensitive file protection).",
+        )
+    return await serve_shielded_upstream(
+        shield_id=record.id,
+        origin_url=record.origin_url,
+        shield_domain=record.domain,
+        request=request,
+        controls=controls,
+        subpath_override=subpath_override,
+    )
+
+
+def _shield_id_from_request(request: _Request) -> str | None:
+    referer = request.headers.get("referer") or ""
+    parts = [part for part in urlparse(referer).path.split("/") if part]
+    if len(parts) >= 2 and parts[0] == "shield":
+        return parts[1]
+    return request.cookies.get("cg_active_shield")
 
 
 def _revoke_shield_record(shield_id: str, user_id: int | None) -> bool:
@@ -827,11 +863,15 @@ async def revoke_hardened_shield(
     )
     if not revoked:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Shield not found.")
-    return {"status": "revoked", "shield_id": shield_id}
+    response = _JSONResponse({"status": "revoked", "shield_id": shield_id})
+    response.delete_cookie("cg_active_shield", path="/")
+    return response
 
 
 @app.get("/shield/{shield_id}", tags=["Live Hardened Shield"])
 @app.get("/shield/{shield_id}/{subpath:path}", tags=["Live Hardened Shield"])
+@app.post("/shield/{shield_id}", tags=["Live Hardened Shield"])
+@app.post("/shield/{shield_id}/{subpath:path}", tags=["Live Hardened Shield"])
 async def serve_hardened_website(shield_id: str, request: _Request, subpath: str = ""):
     """Serve the live target website wrapped in CyberGuard's permitted HTTP/HTML hardening layer."""
     record = await asyncio.to_thread(_get_active_shield, shield_id)
@@ -841,87 +881,7 @@ async def serve_hardened_website(shield_id: str, request: _Request, subpath: str
             detail="CyberGuard Hardened Shield not found or has been revoked.",
         )
 
-    controls = record.controls or {}
-    if controls.get("block_dotenv") and is_blocked_sensitive_path(subpath):
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Blocked by CyberGuard Edge Shield (CWE-538 sensitive file protection).",
-        )
-
-    origin_base = record.origin_url.rstrip("/") + "/"
-    current_url = _urljoin(origin_base, subpath) if subpath else record.origin_url
-    if request.url.query:
-        current_url = f"{current_url}?{request.url.query}"
-
-    upstream_resp = None
-    try:
-        async with httpx.AsyncClient(timeout=8.0, follow_redirects=False, verify=False) as client:
-            for _ in range(4):
-                validated = await asyncio.to_thread(validate_target_url, current_url)
-                if validated.hostname != record.domain:
-                    raise HTTPException(
-                        status_code=status.HTTP_403_FORBIDDEN,
-                        detail="Cross-domain navigation blocked by CyberGuard Edge Shield scope.",
-                    )
-                upstream_resp = await client.get(
-                    validated.normalized_url,
-                    headers={"User-Agent": "CyberGuard-EdgeShield/1.0"},
-                )
-                if upstream_resp.status_code in (301, 302, 303, 307, 308) and upstream_resp.headers.get("location"):
-                    current_url = _urljoin(validated.normalized_url, upstream_resp.headers["location"])
-                    continue
-                break
-    except HTTPException:
-        raise
-    except SSRFError as exc:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
-    except Exception as exc:
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=f"Could not reach origin website {record.domain}: {exc}",
-        ) from exc
-
-    assert upstream_resp is not None
-    content_type = upstream_resp.headers.get("content-type", "application/octet-stream")
-    raw_body = upstream_resp.content[:2 * 1024 * 1024]
-
-    if "text/html" in content_type.lower():
-        text_body = raw_body.decode(upstream_resp.encoding or "utf-8", errors="replace")
-        hardened_html = harden_html_body(
-            text_body,
-            record.origin_url,
-            bool(controls.get("fix_html")),
-            shield_prefix=f"/shield/{shield_id}",
-        )
-        out_body: bytes = hardened_html.encode("utf-8")
-        out_media_type = "text/html; charset=utf-8"
-    else:
-        out_body = raw_body
-        out_media_type = content_type
-
-    out_headers: dict[str, str] = {}
-    for k, v in upstream_resp.headers.items():
-        lk = k.lower()
-        if lk in HOP_BY_HOP_HEADERS or lk == "set-cookie":
-            continue
-        if controls.get("hide_banner") and lk in ("server", "x-powered-by"):
-            continue
-        out_headers[k] = v
-
-    out_headers.update(build_hardened_headers(controls))
-
-    resp = _Response(
-        content=out_body,
-        status_code=upstream_resp.status_code,
-        media_type=out_media_type,
-        headers=out_headers,
-    )
-
-    for raw_cookie in upstream_resp.headers.get_list("set-cookie"):
-        cookie_val = harden_set_cookie(raw_cookie) if controls.get("secure_cookies") else raw_cookie
-        resp.headers.append("set-cookie", cookie_val)
-
-    return resp
+    return await _serve_recorded_shield(record, request, subpath or "")
 
 
 @app.post("/api/v1/shield/{shield_id}/verify", tags=["Live Hardened Shield"])
@@ -981,3 +941,39 @@ async def verify_hardened_shield_live(
             }
         },
     }
+
+
+@app.get("/", tags=["System"])
+async def api_root(request: _Request):
+    """Normal JSON API root; only browsers with an active shield cookie get the SPA document."""
+    shield_id = request.cookies.get("cg_active_shield")
+    if shield_id and "text/html" in request.headers.get("accept", "").lower():
+        record = await asyncio.to_thread(_get_active_shield, shield_id)
+        if record:
+            return await _serve_recorded_shield(record, request, "")
+    return {
+        "status": "ok",
+        "service": "CyberGuard MSME API",
+        "version": "0.3.0",
+    }
+
+
+@app.get("/{full_path:path}", include_in_schema=False)
+async def shielded_spa_fallback(full_path: str, request: _Request):
+    """Last-resort proxy for SPA assets/routes; api/docs/shield routes are never intercepted."""
+    clean_path = full_path.lstrip("/")
+    if clean_path == "api" or clean_path.startswith(
+        ("api/", "shield/", "docs", "openapi.json", "redoc", "health", "_cyberguard/")
+    ):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not found.")
+
+    shield_id = _shield_id_from_request(request)
+    if not shield_id:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not found.")
+    record = await asyncio.to_thread(_get_active_shield, shield_id)
+    if not record:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="CyberGuard Hardened Shield not found or has been revoked.",
+        )
+    return await _serve_recorded_shield(record, request, clean_path)
