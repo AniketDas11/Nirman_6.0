@@ -56,6 +56,7 @@ import {
   type RemediateResponse,
   type ScanListItem,
   type ScanResponse,
+  type ShieldDeployResponse,
   type UserActivitySummary,
   type UserProfile,
 } from "../lib/api";
@@ -92,6 +93,11 @@ type RemediationVerification = {
   beforeScore: number;
   agentKey: string;
   targetUrl: string;
+};
+
+type ShieldVerification = {
+  response: ShieldDeployResponse;
+  beforeScore: number;
 };
 
 const modules: Array<{ key: AuditModule; title: string; icon: LucideIcon }> = [
@@ -140,6 +146,7 @@ function Index() {
   const [isRemediateModalOpen, setIsRemediateModalOpen] = useState(false);
   const [remediationVerification, setRemediationVerification] =
     useState<RemediationVerification | null>(null);
+  const [shieldVerification, setShieldVerification] = useState<ShieldVerification | null>(null);
   const [isRollingBack, setIsRollingBack] = useState(false);
   const [rollbackError, setRollbackError] = useState<string | null>(null);
   const [authChecking, setAuthChecking] = useState(true);
@@ -188,6 +195,7 @@ function Index() {
     setAudit(null);
     setRecentScans([]);
     setRemediationVerification(null);
+    setShieldVerification(null);
     setRollbackError(null);
     setScanError(null);
     setHistoryUnavailable(false);
@@ -222,6 +230,15 @@ function Index() {
       : audit.findings.filter((finding) => finding.severity === filter);
   }, [audit, filter]);
 
+  const displayAudit = useMemo(() => {
+    if (!audit || !shieldVerification) return audit;
+    return {
+      ...audit,
+      score: shieldVerification.response.after_score,
+      grade: shieldVerification.response.after_grade as ScanResponse["grade"],
+    };
+  }, [audit, shieldVerification]);
+
   async function refreshHistory() {
     if (currentUser?.role !== "enterprise") return;
     try {
@@ -243,6 +260,7 @@ function Index() {
       : `https://${trimmedTarget}`;
     setScanError(null);
     setRemediationVerification(null);
+    setShieldVerification(null);
     setRollbackError(null);
     setIsScanning(true);
     try {
@@ -266,6 +284,7 @@ function Index() {
     setLoadingScanId(item.scan_id);
     setScanError(null);
     setRemediationVerification(null);
+    setShieldVerification(null);
     setRollbackError(null);
     try {
       setAudit(await getScan(item.scan_id));
@@ -298,6 +317,21 @@ function Index() {
     void refreshHistory();
   }
 
+  function handleShieldSuccess(response: ShieldDeployResponse) {
+    setShieldVerification({
+      response,
+      beforeScore: audit?.score ?? response.before_score,
+    });
+    setNotice("Edge Shield active — hardened workspace synced");
+    window.setTimeout(() => setNotice(""), 2800);
+  }
+
+  function handleShieldRevoke() {
+    setShieldVerification(null);
+    setNotice("Edge Shield revoked — original audit restored");
+    window.setTimeout(() => setNotice(""), 2800);
+  }
+
   async function handleRollback() {
     if (!remediationVerification || isRollingBack) return;
     setIsRollingBack(true);
@@ -328,6 +362,7 @@ function Index() {
     setAudit(null);
     setRecentScans([]);
     setRemediationVerification(null);
+    setShieldVerification(null);
     setRollbackError(null);
     setScanError(null);
     setHistoryUnavailable(false);
@@ -343,6 +378,7 @@ function Index() {
     setAudit(null);
     setRecentScans([]);
     setRemediationVerification(null);
+    setShieldVerification(null);
     setRollbackError(null);
     setScanError(null);
     setHistoryUnavailable(false);
@@ -625,6 +661,42 @@ function Index() {
               </div>
             ) : null}
 
+            {shieldVerification ? (
+              <div
+                className="mb-6 rounded-lg border border-emerald-300 bg-emerald-50 p-4 text-emerald-950 shadow-xs sm:p-5"
+                role="status"
+                aria-live="polite"
+              >
+                <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
+                  <div className="space-y-1.5">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <ShieldCheck className="size-5 shrink-0 text-emerald-700" aria-hidden="true" />
+                      <span className="text-sm font-bold text-emerald-900">
+                        Edge Shield Active — Hardened Workspace
+                      </span>
+                      <span className="rounded-md bg-emerald-700 px-2.5 py-0.5 text-xs font-bold text-white">
+                        {shieldVerification.response.after_score > shieldVerification.beforeScore
+                          ? `Before: ${shieldVerification.beforeScore}/100 → After: ${shieldVerification.response.after_score}/100 (${shieldVerification.response.after_grade})`
+                          : `Score: ${shieldVerification.response.after_score}/100 (${shieldVerification.response.after_grade}) · Web-layer headers already passing (remaining findings are DNS/TLS)`}
+                      </span>
+                    </div>
+                    <p className="text-xs text-emerald-900">
+                      Shield active on {shieldVerification.response.domain}. Your original audit is
+                      restored automatically when the shield is revoked.
+                    </p>
+                  </div>
+                  <a
+                    href={shieldVerification.response.fixed_website_url}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="no-print inline-flex h-9 shrink-0 items-center gap-2 rounded-lg bg-emerald-700 px-4 text-xs font-semibold text-white hover:bg-emerald-800"
+                  >
+                    Open Fixed Website ↗
+                  </a>
+                </div>
+              </div>
+            ) : null}
+
             <form
               className="scan-input mb-6 rounded-md border border-border bg-card p-4 shadow-sm sm:p-5"
               onSubmit={handleScan}
@@ -715,7 +787,7 @@ function Index() {
               <div className="min-w-0">
                 {audit ? (
                   <AuditReport
-                    audit={audit}
+                    audit={displayAudit ?? audit}
                     filter={filter}
                     setFilter={setFilter}
                     findings={visibleFindings}
@@ -803,6 +875,8 @@ function Index() {
           scan={audit}
           onClose={() => setIsRemediateModalOpen(false)}
           onSuccess={handleRemediationSuccess}
+          onShieldSuccess={handleShieldSuccess}
+          onShieldRevoke={handleShieldRevoke}
         />
       ) : null}
 

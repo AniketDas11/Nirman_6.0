@@ -78,6 +78,7 @@ interface Props {
     onClose: () => void;
     onSuccess: (response: RemediateResponse, agentKeyUsed: string) => void;
     onShieldSuccess?: (response: ShieldDeployResponse) => void;
+    onShieldRevoke?: () => void;
 }
 
 export const RemoteRemediateModal: React.FC<Props> = ({
@@ -85,6 +86,7 @@ export const RemoteRemediateModal: React.FC<Props> = ({
     onClose,
     onSuccess,
     onShieldSuccess,
+    onShieldRevoke,
 }) => {
     const failedCodes = useMemo(() => new Set(scan.findings.map((f) => f.code)), [scan.findings]);
 
@@ -117,6 +119,9 @@ export const RemoteRemediateModal: React.FC<Props> = ({
     const [copied, setCopied] = useState(false);
     const [revoking, setRevoking] = useState(false);
     const [revoked, setRevoked] = useState(false);
+
+    const originAgentVerified = preflight?.agent_installed === true;
+    const activeMode = originAgentVerified && mode === "origin_agent" ? "origin_agent" : "edge_shield";
 
     useEffect(() => {
         let active = true;
@@ -168,12 +173,17 @@ export const RemoteRemediateModal: React.FC<Props> = ({
 
     const handleApply = async (e: React.FormEvent) => {
         e.preventDefault();
+        if (mode === "origin_agent" && !originAgentVerified) {
+            setMode("edge_shield");
+            setError("Origin Agent not detected on target — using zero-touch Edge Shield");
+            return;
+        }
         if (!approved || selectedPatches.length === 0) return;
         setSubmitting(true);
         setError(null);
 
         try {
-            if (mode === "origin_agent") {
+            if (activeMode === "origin_agent") {
                 const response = await applyRemoteRemediation({
                     url: scan.normalized_url,
                     agent_key: agentKey.trim(),
@@ -225,6 +235,7 @@ export const RemoteRemediateModal: React.FC<Props> = ({
             await revokeHardenedShield(shieldResult.shield_id);
             setRevoked(true);
             setLiveProof(null);
+            onShieldRevoke?.();
         } catch (err) {
             setError(err instanceof Error ? err.message : "Failed to revoke shield.");
         } finally {
@@ -452,17 +463,17 @@ export const RemoteRemediateModal: React.FC<Props> = ({
                     <div>
                         <span
                             className={`inline-block rounded px-2.5 py-0.5 text-xs font-semibold text-white ${
-                                mode === "origin_agent" ? "bg-emerald-700" : "bg-blue-700"
+                                activeMode === "origin_agent" ? "bg-emerald-700" : "bg-blue-700"
                             }`}
                         >
                             {preflightLoading
                                 ? "Checking Target Capabilities..."
-                                : mode === "origin_agent"
+                                : activeMode === "origin_agent"
                                   ? "Origin Agent Verified — Direct Server Fix"
                                   : "CyberGuard Edge Hardening Shield (IT Act Sec. 43 Compliant)"}
                         </span>
                         <h3 className="mt-1.5 text-lg font-bold text-slate-900">
-                            {mode === "origin_agent"
+                            {activeMode === "origin_agent"
                                 ? `Authorize Direct Server Patch on ${scan.domain}`
                                 : `Grant Permissions to Harden & Serve ${scan.domain}`}
                         </h3>
@@ -484,19 +495,30 @@ export const RemoteRemediateModal: React.FC<Props> = ({
                     <span className="text-slate-700">
                         Remediation Mode:{" "}
                         <strong>
-                            {mode === "origin_agent"
+                            {activeMode === "origin_agent"
                                 ? "Direct Origin Agent"
                                 : "Lawful Edge Hardening Shield (No Origin Alteration)"}
                         </strong>
+                        {!originAgentVerified && !preflightLoading ? (
+                            <span className="ml-2 text-[11px] font-normal text-slate-500">
+                                Origin Agent not detected on target — using zero-touch Edge Shield
+                            </span>
+                        ) : null}
                     </span>
                     <button
                         type="button"
+                        disabled={!originAgentVerified}
+                        title={
+                            originAgentVerified
+                                ? undefined
+                                : "Origin Agent not detected on target — using zero-touch Edge Shield"
+                        }
                         onClick={() =>
                             setMode((m) => (m === "origin_agent" ? "edge_shield" : "origin_agent"))
                         }
-                        className="font-semibold text-blue-700 hover:underline"
+                        className="font-semibold text-blue-700 hover:underline disabled:cursor-not-allowed disabled:text-slate-400 disabled:no-underline"
                     >
-                        Switch to {mode === "origin_agent" ? "Edge Shield" : "Origin Agent"}
+                        Switch to {activeMode === "origin_agent" ? "Edge Shield" : "Origin Agent"}
                     </button>
                 </div>
 
@@ -551,8 +573,8 @@ export const RemoteRemediateModal: React.FC<Props> = ({
                         </div>
                     )}
 
-                    <div className={`grid gap-3 ${mode === "origin_agent" ? "sm:grid-cols-2" : ""}`}>
-                        {mode === "origin_agent" && (
+                    <div className={`grid gap-3 ${activeMode === "origin_agent" ? "sm:grid-cols-2" : ""}`}>
+                        {activeMode === "origin_agent" && (
                             <div>
                                 <label className="block text-xs font-semibold text-slate-700">
                                     Scoped CyberGuard Agent Key
@@ -588,7 +610,7 @@ export const RemoteRemediateModal: React.FC<Props> = ({
                             className="mt-0.5 h-4 w-4 rounded border-slate-300"
                         />
                         <span>
-                            {mode === "origin_agent" ? (
+                            {activeMode === "origin_agent" ? (
                                 <>
                                     I am the authorized owner/administrator of{" "}
                                     <strong>{scan.domain}</strong> and grant explicit permission
@@ -628,15 +650,15 @@ export const RemoteRemediateModal: React.FC<Props> = ({
                                 submitting ||
                                 !approved ||
                                 selectedPatches.length === 0 ||
-                                (mode === "origin_agent" && !agentKey.trim())
+                                (activeMode === "origin_agent" && !agentKey.trim())
                             }
                             className="rounded-lg bg-emerald-700 px-5 py-2 text-sm font-semibold text-white transition hover:bg-emerald-800 disabled:opacity-50"
                         >
                             {submitting
-                                ? mode === "origin_agent"
+                                ? activeMode === "origin_agent"
                                     ? "Patching & Re-Scanning..."
                                     : "Deploying Fixed Website..."
-                                : mode === "origin_agent"
+                                : activeMode === "origin_agent"
                                   ? "Approve, Apply & Verify"
                                   : "Grant Permissions & Return Fixed Website"}
                         </button>
